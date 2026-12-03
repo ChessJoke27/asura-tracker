@@ -1,0 +1,13 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Eine Liste pro geheimer Kennung (24–64 Zeichen, steht nur im Link).
+    // Kein Auflisten, kein Löschen von außen.
+    match /trackers/{tid} {
+      allow get: if tid.size() >= 24 && tid.size() <= 64;
+      allow create, update: if tid.size() >= 24 && tid.size() <= 64
+        && request.resource.data.keys().hasOnly(['items', 'updated']);
+      allow list, delete: if false;
+    }
+  }
+}
