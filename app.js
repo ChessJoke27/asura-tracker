@@ -45,6 +45,7 @@ async function makeStore(onChange) {
         set: (slug, obj) => fs.setDoc(ref, { items: { [slug]: obj }, updated: fs.serverTimestamp() }, { merge: true }),
         del: slug => fs.updateDoc(ref, new fs.FieldPath("items", slug), fs.deleteField()),
         setMany: objs => fs.setDoc(ref, { items: objs, updated: fs.serverTimestamp() }, { merge: true }),
+        delMany: slugs => slugs.length ? fs.updateDoc(ref, ...slugs.flatMap(sl => [new fs.FieldPath("items", sl), fs.deleteField()])) : null,
       };
     } catch (e) {
       console.error(e);
@@ -61,6 +62,7 @@ async function makeStore(onChange) {
     set: async (slug, obj) => { const all = read(); all[slug] = obj; write(all); },
     del: async slug => { const all = read(); delete all[slug]; write(all); },
     setMany: async objs => { write({ ...read(), ...objs }); },
+    delMany: async slugs => { const all = read(); slugs.forEach(sl => delete all[sl]); write(all); },
   };
 }
 
@@ -71,6 +73,32 @@ const saveItem = (slug, patch) => {
   ITEMS[slug] = obj; render();
   return store.set(slug, obj);
 };
+
+// Ändert mehrere Einträge auf einmal (patchFn bekommt slug + alten Eintrag, gibt Änderungen zurück oder null = löschen)
+// und bietet anschließend „Rückgängig“ an.
+async function changeMany(slugs, patchFn, message) {
+  const before = {};
+  const sets = {}, dels = [];
+  for (const slug of slugs) {
+    if (!ITEMS[slug]) continue;
+    before[slug] = ITEMS[slug];
+    const patch = patchFn(slug, ITEMS[slug]);
+    if (patch === null) { dels.push(slug); delete ITEMS[slug]; }
+    else { sets[slug] = { ...ITEMS[slug], ...patch }; ITEMS[slug] = sets[slug]; }
+  }
+  render();
+  try {
+    if (Object.keys(sets).length) await store.setMany(sets);
+    if (dels.length) await store.delMany(dels);
+  } catch (e) { console.error(e); toast("Fehler beim Speichern: " + (e.code || e.message)); return; }
+  if (message) toast(message, () => restore(before));
+}
+async function restore(before) {
+  for (const [slug, obj] of Object.entries(before)) ITEMS[slug] = obj;
+  render();
+  try { await store.setMany(before); toast("Rückgängig gemacht"); }
+  catch (e) { toast("Rückgängig fehlgeschlagen: " + (e.code || e.message)); }
+}
 
 // ------------------------------------------------------------ Katalog
 let CAT = { updated: 0, series: [] };
@@ -153,6 +181,9 @@ function latestFreeOf(slug) { return view(slug).latest_free_total || 0; }
 
 // ------------------------------------------------------------ Texte & Helfer
 let tab = lsGet("tab") || "reading";
+let selectMode = false;
+const selected = new Set();
+let filterText = "";
 let openSlug = null;
 const finders = {};
 const closedSections = new Set(JSON.parse(lsGet("closed") || '["uptodate","finished"]'));
@@ -185,9 +216,13 @@ function clock(ms) {
 }
 const chapterUrl = (it, n) => `${it.url}/chapter/${n}`;
 const stars = p => (PRIOS.find(x => x.v === p) || PRIOS[1]).s;
-function toast(msg) {
-  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
-  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2800);
+function toast(msg, undo) {
+  const t = $("#toast");
+  t.innerHTML = esc(msg) + (undo ? ` <button class="undo">Rückgängig</button>` : "");
+  t.classList.toggle("has-undo", !!undo);
+  t.classList.add("show");
+  if (undo) t.querySelector(".undo").onclick = () => { t.classList.remove("show"); undo(); };
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), undo ? 6000 : 2800);
 }
 function slugFromInput(text) {
   text = (text || "").trim();
@@ -252,7 +287,9 @@ function editPanel(it) {
     <div class="row"><span class="lbl">Priorität</span><div class="seg">${PRIOS.map(p =>
       `<button data-act="prio" data-v="${p.v}" class="${it.priority === p.v ? "on" : ""}"><span class="s">${p.s}</span> ${p.l}</button>`).join("")}</div></div>
     ${it.source === "manual" ? "" : `<div class="row"><span class="lbl">Gelesen bis</span>
+      <button class="btn small" data-act="minus" title="Ein Chapter zurück">−1</button>
       <input type="number" step="any" min="0" inputmode="decimal" class="lastread" value="${esc(it.last_read)}">
+      <button class="btn small" data-act="plus" title="Ein Chapter weiter">+1</button>
       <button class="btn small primary" data-act="save">Speichern</button></div>`}
     <textarea class="notefield" placeholder="Notiz (z. B. warum abgebrochen, wer es empfohlen hat …)">${esc(it.note)}</textarea>
     <div class="row">
@@ -264,8 +301,9 @@ function editPanel(it) {
   </div>`;
 }
 function shell(it, cls, bodyHtml, actionsHtml, extraPanel = "") {
-  return `<div class="card ${cls} ${openSlug === it.slug ? "open" : ""} ${finders[it.slug] ? "finding" : ""}" data-slug="${esc(it.slug)}">
-    ${coverHtml(it)}
+  const sel = selectMode ? (selected.has(it.slug) ? "selectable selected" : "selectable") : "";
+  return `<div class="card ${cls} ${sel} ${openSlug === it.slug && !selectMode ? "open" : ""} ${finders[it.slug] && !selectMode ? "finding" : ""}" data-slug="${esc(it.slug)}">
+    <div class="coverwrap">${coverHtml(it)}${selectMode ? `<span class="check">${selected.has(it.slug) ? "✓" : ""}</span>` : ""}</div>
     <div class="info">
       ${bodyHtml}
       ${it.note ? `<div class="note">„${esc(it.note)}“</div>` : ""}
@@ -398,9 +436,17 @@ function connNote() {
   return `<div class="conn warn">⚠️ ${why}: deine Liste wird nur auf diesem Gerät gespeichert.</div>`;
 }
 
+function matchesFilter(it) {
+  if (!filterText) return true;
+  const f = norm(filterText);
+  return norm(it.title).includes(f) || norm(it.note).includes(f) || norm(it.slug).includes(f);
+}
+
 function render() {
   if (!store) return;
   LIST = Object.keys(ITEMS).map(view);
+  for (const s of [...selected]) if (!ITEMS[s]) selected.delete(s);
+  renderBulkBar();
   const reading = LIST.filter(i => i.category === "reading");
   const totalNew = reading.reduce((a, i) => a + i.unread, 0);
   const t = CAT.updated ? `Asura-Stand ${ago(CAT.updated * 1000)}` : "Katalog lädt …";
@@ -408,12 +454,15 @@ function render() {
   document.title = totalNew ? `(${totalNew}) Asura Tracker` : "Asura Tracker";
   renderTabs();
 
-  const mine = LIST.filter(i => i.category === tab);
+  const allMine = LIST.filter(i => i.category === tab);
+  const mine = allMine.filter(matchesFilter);
   let html = connNote();
+  if (filterText) html += `<div class="filterinfo">${mine.length} von ${allMine.length} Serien passen zu „${esc(filterText)}“ <button class="btn small ghost" data-clearfilter>✕ Filter löschen</button></div>`;
   if (!LIST.length) {
     html += `<div class="empty"><b>Noch keine Serien</b>Tippe auf <b style="display:inline">+</b>, um deine Manhwa hinzuzufügen –
       oder importiere unter ⚙ deine Liste aus der alten PC-Version.</div>`;
   } else if (tab === "reading") {
+    const reading = mine;
     const alerts = reading.filter(i => i.status_alert && !i.unread).sort(byPrioTime);
     const fresh = reading.filter(i => i.unread > 0).sort(byPrioTime);
     const rest = reading.filter(i => !i.unread && !i.status_alert);
@@ -445,6 +494,7 @@ function render() {
   const focused = document.activeElement?.closest?.(".card") && document.activeElement.matches("input, textarea");
   if (focused) return;
   main.innerHTML = html;
+  document.body.classList.toggle("selecting", selectMode);
 }
 
 // ------------------------------------------------------------ Interaktion
@@ -454,6 +504,19 @@ $("#tabs").addEventListener("click", e => {
 });
 
 main.addEventListener("click", async e => {
+  if (e.target.closest("[data-clearfilter]")) { setFilter(""); return; }
+  if (selectMode) {
+    const h2 = e.target.closest("h2");
+    if (h2) {  // ganzen Abschnitt auswählen / abwählen
+      const slugs = [...h2.nextElementSibling.querySelectorAll(".card")].map(c => c.dataset.slug);
+      const all = slugs.every(sl => selected.has(sl));
+      slugs.forEach(sl => all ? selected.delete(sl) : selected.add(sl));
+      render(); return;
+    }
+    const c = e.target.closest(".card");
+    if (c) { e.preventDefault(); toggleSelect(c.dataset.slug); }
+    return;
+  }
   const h = e.target.closest("h2.toggle");
   if (h) {
     const id = h.dataset.sec;
@@ -469,35 +532,159 @@ main.addEventListener("click", async e => {
   try {
     switch (act) {
       case "toggle": openSlug = openSlug === slug ? null : slug; cardEl.classList.toggle("open"); return;
-      case "next": upd({ r: it.next }); toast(`Ch. ${fmt(it.next)} als gelesen markiert`); return;
-      case "readall": await upd({ r: Math.max(it.latest_free_total || 0, it.last_read) }); toast("Alles gelesen ✓"); return;
+      case "next": changeMany([slug], () => ({ r: it.next }), `${it.title}: Ch. ${fmt(it.next)} gelesen`); return;
+      case "readall": await changeMany([slug], () => ({ r: Math.max(it.latest_free_total || 0, it.last_read) }), `${it.title}: alles gelesen ✓`); return;
       case "dismiss": await upd({ s: BY_SLUG.get(slug)?.st }); return;
-      case "cat": openSlug = null; await upd({ c: v }); toast(`→ ${CATS.find(c => c.id === v).label}`); return;
+      case "cat": openSlug = null; await changeMany([slug], () => ({ c: v }), `${it.title} → ${CATS.find(c => c.id === v).label}`); return;
       case "prio": await upd({ p: +v }); toast(`Priorität: ${PRIOS.find(p => p.v === +v).l}`); return;
-      case "save": openSlug = null; await upd({ r: parseFloat(cardEl.querySelector(".lastread").value) || 0 }); toast("Gespeichert"); return;
+      case "save": openSlug = null; await changeMany([slug], () => ({ r: parseFloat(cardEl.querySelector(".lastread").value) || 0 }), "Stand gespeichert"); return;
+      case "minus": case "plus": {
+        const inp = cardEl.querySelector(".lastread");
+        inp.value = Math.max(0, Math.floor((parseFloat(inp.value) || 0) + (act === "plus" ? 1 : -1))); return;
+      }
       case "savenote": await upd({ n: cardEl.querySelector(".notefield").value.trim() }); toast("Notiz gespeichert"); return;
-      case "remove":
-        if (!confirm(`„${it.title}“ aus deiner Liste entfernen?`)) return;
-        openSlug = null; delete ITEMS[slug]; render(); await store.del(slug); toast("Entfernt"); return;
-      case "resume": await upd({ c: "reading" }); toast("Wieder bei „Lesen“"); return;
-      case "start": case "fromstart": upd({ c: "reading", r: 1 }); toast("Ch. 1 gelesen – jetzt unter „Lesen“"); return;
+      case "remove": openSlug = null; await changeMany([slug], () => null, `„${it.title}“ entfernt`); return;
+      case "resume": await changeMany([slug], () => ({ c: "reading" }), `${it.title}: wieder bei „Lesen“`); return;
+      case "start": case "fromstart": changeMany([slug], () => ({ c: "reading", r: 1 }), `${it.title}: Ch. 1 gelesen – jetzt unter „Lesen“`); return;
       case "adopt": await adopt(slug); toast("Übernommen – jetzt mit Asura verknüpft"); return;
       case "takeknown": {
         const n = parseFloat(cardEl.querySelector(".known").value);
         if (isNaN(n)) { toast("Bitte Chapter-Nummer eingeben"); return; }
         document.activeElement?.blur();
-        await upd({ c: "reading", r: n }); toast(`Stand Ch. ${n} – jetzt unter „Lesen“`); return;
+        await changeMany([slug], () => ({ c: "reading", r: n }), `Stand Ch. ${n} – jetzt unter „Lesen“`); return;
       }
       case "findstart": finders[slug] = { lo: 0, hi: Math.floor(it.latest_free_total || it.latest || 1) + 1, steps: 0 }; render(); return;
       case "findyes": { const f = finders[slug]; f.lo = Math.floor((f.lo + f.hi) / 2); f.steps++; render(); return; }
       case "findno": { const f = finders[slug]; f.hi = Math.floor((f.lo + f.hi) / 2); f.steps++; render(); return; }
       case "findstop": delete finders[slug]; render(); return;
-      case "takefound": delete finders[slug]; await upd({ c: "reading", r: +v }); toast(`Stand Ch. ${v} – jetzt unter „Lesen“`); return;
+      case "takefound": delete finders[slug]; await changeMany([slug], () => ({ c: "reading", r: +v }), `Stand Ch. ${v} – jetzt unter „Lesen“`); return;
     }
   } catch (err) { console.error(err); toast("Fehler beim Speichern: " + (err.code || err.message)); }
 });
 
 $("#reload").onclick = async () => { await loadCatalog(); toast(CAT.updated ? `Asura-Stand ${ago(CAT.updated * 1000)}` : "Katalog noch nicht da"); };
+
+// ------------------------------------------------------------ Mehrere auswählen
+function setSelectMode(on, first) {
+  selectMode = on; selected.clear();
+  if (on && first) selected.add(first);
+  openSlug = null; render();
+}
+function toggleSelect(slug) {
+  selected.has(slug) ? selected.delete(slug) : selected.add(slug);
+  if (!selected.size) { setSelectMode(false); return; }
+  render();
+}
+function visibleSlugs() { return [...main.querySelectorAll(".card")].map(c => c.dataset.slug); }
+
+function renderBulkBar() {
+  const bar = $("#bulkbar");
+  bar.classList.toggle("show", selectMode);
+  $("#fab").style.display = selectMode ? "none" : "";
+  $("#selectbtn").classList.toggle("on", selectMode);
+  if (!selectMode) return;
+  const n = selected.size;
+  const vis = visibleSlugs();
+  const allSel = vis.length && vis.every(s => selected.has(s));
+  bar.innerHTML = `
+    <div class="bulk-top"><b>${n} ausgewählt</b>
+      <button class="btn small ghost" data-bulk="all">${allSel ? "Keine" : "Alle"}</button>
+      <button class="btn small ghost" data-bulk="close" aria-label="Auswahl beenden">✕</button></div>
+    <div class="bulk-actions">
+      <button class="btn small" data-bulk="read" ${n ? "" : "disabled"}>✓ Gelesen</button>
+      <button class="btn small" data-bulk="cat" ${n ? "" : "disabled"}>Kategorie …</button>
+      <button class="btn small" data-bulk="prio" ${n ? "" : "disabled"}>★ Priorität …</button>
+      <button class="btn small danger" data-bulk="remove" ${n ? "" : "disabled"}>Entfernen</button>
+    </div>`;
+}
+
+$("#bulkbar").addEventListener("click", async e => {
+  const b = e.target.closest("[data-bulk]"); if (!b) return;
+  const slugs = [...selected];
+  const n = slugs.length;
+  switch (b.dataset.bulk) {
+    case "close": setSelectMode(false); return;
+    case "all": {
+      const vis = visibleSlugs();
+      if (vis.every(s => selected.has(s))) vis.forEach(s => selected.delete(s)); else vis.forEach(s => selected.add(s));
+      render(); return;
+    }
+    case "read":
+      await changeMany(slugs, sl => { const v = view(sl); return v.source === "manual" ? {} : { r: Math.max(v.latest_free_total || 0, v.last_read) }; },
+        `${n} ${n === 1 ? "Serie" : "Serien"} auf neuesten Stand gesetzt`);
+      setSelectMode(false); return;
+    case "remove":
+      await changeMany(slugs, () => null, `${n} ${n === 1 ? "Serie" : "Serien"} entfernt`);
+      setSelectMode(false); return;
+    case "cat": case "prio": openBulkSheet(b.dataset.bulk); return;
+  }
+});
+
+function openBulkSheet(kind) {
+  const body = kind === "cat"
+    ? CATS.map(c => `<button class="btn" data-bulkset="c" data-v="${c.id}">${c.label}</button>`).join("")
+    : PRIOS.map(p => `<button class="btn" data-bulkset="p" data-v="${p.v}"><span class="s">${p.s}</span> ${p.l}</button>`).join("");
+  $("#bulksheet-title").textContent = `${selected.size} ausgewählt: ${kind === "cat" ? "Kategorie" : "Priorität"}`;
+  $("#bulksheet-body").innerHTML = body;
+  openSheet($("#bulksheet"));
+}
+$("#bulksheet-body").addEventListener("click", async e => {
+  const b = e.target.closest("[data-bulkset]"); if (!b) return;
+  const field = b.dataset.bulkset, val = field === "p" ? +b.dataset.v : b.dataset.v;
+  const slugs = [...selected], n = slugs.length;
+  closeSheets();
+  const label = field === "c" ? CATS.find(c => c.id === val).label : PRIOS.find(p => p.v === val).l;
+  await changeMany(slugs, () => ({ [field]: val }), `${n} ${n === 1 ? "Serie" : "Serien"} → ${label}`);
+  setSelectMode(false);
+});
+$("#selectbtn").onclick = () => setSelectMode(!selectMode);
+
+// Lange drücken (Handy) startet die Auswahl
+{
+  let timer = null, startX = 0, startY = 0, fired = false;
+  main.addEventListener("pointerdown", e => {
+    const c = e.target.closest(".card"); if (!c || selectMode || e.button > 0) return;
+    if (e.target.closest("input, textarea, .panel")) return;
+    fired = false; startX = e.clientX; startY = e.clientY;
+    timer = setTimeout(() => { fired = true; navigator.vibrate?.(15); setSelectMode(true, c.dataset.slug); }, 480);
+  });
+  const cancel = e => {
+    if (timer && (e.type !== "pointermove" || Math.hypot(e.clientX - startX, e.clientY - startY) > 10)) { clearTimeout(timer); timer = null; }
+  };
+  ["pointerup", "pointercancel", "pointermove", "scroll"].forEach(t => main.addEventListener(t, cancel, { passive: true }));
+  main.addEventListener("click", e => {
+    // nur den Klick verschlucken, der vom langen Drücken selbst stammt (gleiche Stelle)
+    if (fired && Math.hypot(e.clientX - startX, e.clientY - startY) < 15) { e.preventDefault(); e.stopImmediatePropagation(); }
+    fired = false;
+  }, true);
+  main.addEventListener("contextmenu", e => { if (e.target.closest(".card") && (fired || timer)) e.preventDefault(); });
+}
+
+// ------------------------------------------------------------ Filter
+function setFilter(v) {
+  filterText = v.trim(); $("#filter").value = v; $("#filterclear").hidden = !v; render();
+}
+$("#filter").addEventListener("input", e => { filterText = e.target.value.trim(); $("#filterclear").hidden = !filterText; render(); });
+$("#filterclear").onclick = () => { setFilter(""); $("#filter").focus(); };
+
+// ------------------------------------------------------------ Tastatur (PC)
+document.addEventListener("keydown", e => {
+  const typing = e.target.matches("input, textarea, select");
+  if (e.key === "Escape") {
+    if (document.querySelector(".sheet.show")) { closeSheets(); return; }
+    if (typing && e.target.id === "filter") { setFilter(""); e.target.blur(); return; }
+    if (selectMode) { setSelectMode(false); return; }
+    if (openSlug) { openSlug = null; render(); return; }
+  }
+  if (typing || e.ctrlKey || e.metaKey || e.altKey || document.querySelector(".sheet.show")) return;
+  const k = e.key.toLowerCase();
+  if (k === "/" || k === "f") { e.preventDefault(); $("#filter").focus(); }
+  else if (k === "n" || k === "+") { e.preventDefault(); $("#fab").click(); }
+  else if (k === "m") setSelectMode(!selectMode);
+  else if (k === "a" && selectMode) { visibleSlugs().forEach(s => selected.add(s)); render(); }
+  else if (["1", "2", "3", "4"].includes(k)) { tab = CATS[+k - 1].id; lsSet("tab", tab); render(); }
+  else if (k === "r") $("#reload").click();
+});
 
 // ------------------------------------------------------------ Hinzufügen
 let addCat = "reading", addPrio = 2;
@@ -580,7 +767,7 @@ function doAdd(input, lastRead, btn) {
     const lr = lastRead === "" ? null : parseFloat(lastRead);
     const r = addSeries(input, { lastRead: isNaN(lr) ? null : lr, category: addCat, priority: addPrio });
     btn.outerHTML = `<span class="hint">✓ hinzugefügt (${esc(CATS.find(c => c.id === r.category).label)})</span>`;
-    toast(`${r.title} hinzugefügt`);
+    toast(`${r.title} hinzugefügt`, () => changeMany([r.slug], () => null, ""));
   } catch (e) { toast(e.message); }
 }
 
@@ -622,6 +809,11 @@ function renderSettings() {
       <div class="hint">${fbReady ? "Die Datenbank ist gerade nicht erreichbar." : "Es ist noch keine Online-Datenbank eingetragen (config.js). Bis dahin bleibt die Liste nur in diesem Browser."}</div></div>`;
 
   $("#settings-body").innerHTML = conn + `
+    <div class="box"><b>Ansicht</b>
+      <label class="row"><input type="checkbox" id="compact" ${document.body.classList.contains("compact") ? "checked" : ""}> Kompakte Ansicht (kleinere Karten)</label>
+      <label class="row"><input type="checkbox" id="hidecovers" ${document.body.classList.contains("nocovers") ? "checked" : ""}> Cover ausblenden</label>
+      <div class="hint"><b>Mehrere ändern:</b> Karte lange gedrückt halten oder ☑ oben antippen. Abschnitts-Überschrift antippen = ganzen Abschnitt auswählen.</div>
+      <div class="hint"><b>Tastenkürzel am PC:</b> <code>/</code> Filter · <code>N</code> Hinzufügen · <code>M</code> Mehrfachauswahl · <code>A</code> alle auswählen · <code>1–4</code> Reiter · <code>R</code> neu laden · <code>Esc</code> schließen</div></div>
     <div class="box"><b>Liste aus der alten PC-Version übernehmen</b>
       <div class="hint">Wähle die Datei <code>data.json</code> der PC-Version. Serien, Stände, Kategorien, Prioritäten und Notizen werden übernommen.</div>
       <div class="row"><span class="lbl">Serien mit Stand 0</span>
@@ -632,6 +824,8 @@ function renderSettings() {
       <div class="hint">${Object.keys(ITEMS).length} Einträge · Asura-Katalog: ${CAT.count || 0} Serien, Stand ${CAT.updated ? clock(CAT.updated * 1000) : "–"}</div>
       <div><button class="btn small" id="exportbtn">Liste als Datei sichern</button></div></div>`;
 
+  $("#compact").onchange = e => { document.body.classList.toggle("compact", e.target.checked); lsSet("compact", e.target.checked ? "1" : ""); };
+  $("#hidecovers").onchange = e => { document.body.classList.toggle("nocovers", e.target.checked); lsSet("nocovers", e.target.checked ? "1" : ""); };
   $("#copylink")?.addEventListener("click", async () => {
     try { await navigator.clipboard.writeText(myLink()); toast("Link kopiert"); } catch { toast("Bitte den Link markieren und kopieren"); }
   });
@@ -678,6 +872,8 @@ $("#importfile").addEventListener("change", async e => {
 });
 
 // ------------------------------------------------------------ Start
+if (lsGet("compact")) document.body.classList.add("compact");
+if (lsGet("nocovers")) document.body.classList.add("nocovers");
 (async () => {
   store = await makeStore(items => { ITEMS = { ...items }; render(); });
   // Einträge, die vor dem Anlegen der Online-Liste nur lokal waren, einmalig hochladen
