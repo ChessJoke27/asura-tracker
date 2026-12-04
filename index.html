@@ -221,6 +221,24 @@
   body.nocovers:not(.selecting) .coverwrap { display: none; }
   .row input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
   code { background: var(--bg); padding: 1px 5px; border-radius: 5px; font-size: 12px; }
+
+  /* Für die Fahrt */
+  .tripbtn { width: 100%; margin-top: 14px; background: linear-gradient(90deg, rgba(155,77,255,.22), rgba(155,77,255,.08));
+    border: 1px solid rgba(155,77,255,.45); color: var(--text); border-radius: var(--radius); padding: 11px 14px;
+    font: inherit; font-weight: 650; font-size: 15px; text-align: left; cursor: pointer; display: flex; flex-direction: column; gap: 2px; }
+  .tripbtn span { font-weight: 400; font-size: 12.5px; color: var(--dim); }
+  .tripsum { display: flex; align-items: center; gap: 12px; justify-content: space-between; flex-wrap: wrap;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+  .tripsteps { margin: 12px 0 4px; padding-left: 20px; color: var(--dim); font-size: 13.5px; display: flex; flex-direction: column; gap: 4px; }
+  .triprow { display: grid; grid-template-columns: 24px 36px 1fr auto; gap: 10px; align-items: center; padding: 8px 6px;
+    border-bottom: 1px solid var(--line); cursor: pointer; }
+  .triprow input { width: 20px; height: 20px; accent-color: var(--green); }
+  .triprow img, .nocover.small { width: 36px; height: 50px; border-radius: 6px; object-fit: cover; background: var(--card2); }
+  .tripinfo { display: flex; flex-direction: column; min-width: 0; }
+  .tripinfo b { font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .triprow.done { opacity: .55; }
+  .triprow.done b { text-decoration: line-through; }
+  .conn.offline { border-color: rgba(96,165,250,.45); color: #bfdbfe; }
 </style>
 </head>
 <body>
@@ -291,6 +309,11 @@
 <div class="sheet" id="bulksheet">
   <h3><span id="bulksheet-title">Ändern</span> <button class="btn small ghost" data-close>Abbrechen</button></h3>
   <div class="bulkchoices" id="bulksheet-body"></div>
+</div>
+
+<div class="sheet" id="tripsheet">
+  <h3>🧳 Für die Fahrt <button class="btn small ghost" data-close>Fertig</button></h3>
+  <div id="trip-body"></div>
 </div>
 
 <input type="file" id="importfile" accept=".json,application/json" hidden>

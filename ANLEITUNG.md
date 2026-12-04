@@ -35,3 +35,13 @@ Den Link nicht öffentlich posten – wer ihn kennt, kann deine Liste ändern.
 - Gelb = Status geändert (z. B. **abgeschlossen**), mit „OK“ bestätigen.
 - **⋯** an jeder Serie: Kategorie, Priorität, Stand, Notiz, Entfernen.
 - ⚙ → **Liste als Datei sichern** für ein Backup.
+
+## Unterwegs ohne Internet
+- **Tracker offline:** Nach einmaligem Öffnen mit Internet startet die Seite auch ohne Netz (letzter Asura-Stand).
+  „Gelesen“-Markierungen und andere Änderungen werden auf dem Gerät gespeichert und automatisch hochgeladen,
+  sobald wieder Internet da ist (Hinweis oben: 📴 Offline / ⏳ wird gespeichert).
+- **Chapter selbst offline lesen:** über **Asura Offline** (https://asura.gg, Teil von Asura+ Premium).
+- **🧳 Für die Fahrt vorbereiten** (Reiter „Lesen“): zeigt alle Serien mit ungelesenen Chaptern nach Priorität,
+  mit Link zu Asura Offline. Geladene Serien abhaken – kommt danach ein neues Chapter, ist der Haken wieder weg.
+  Die Haken gelten pro Gerät (also z. B. nur auf dem Tablet).
+- Vor der Abfahrt: Tracker und Asura Offline einmal im **Flugmodus** öffnen und testen.

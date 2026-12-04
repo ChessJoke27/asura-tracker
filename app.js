@@ -29,6 +29,9 @@ const myLink = () => KEY ? `${location.origin}${location.pathname}?k=${KEY}` : "
 
 // ------------------------------------------------------------ Speicher
 let ITEMS = {};
+const SYNC = { pending: false, fromCache: false };
+// Schreibvorgänge nicht abwarten: offline würden sie erst bei Verbindung „fertig“.
+const bg = p => Promise.resolve(p).catch(e => { console.error(e); toast("Fehler beim Speichern: " + (e.code || e.message)); });
 let store = null;
 
 async function makeStore(onChange) {
@@ -36,10 +39,17 @@ async function makeStore(onChange) {
     try {
       const { initializeApp } = await import(`https://www.gstatic.com/firebasejs/${FB_VERSION}/firebase-app.js`);
       const fs = await import(`https://www.gstatic.com/firebasejs/${FB_VERSION}/firebase-firestore.js`);
-      const db = fs.getFirestore(initializeApp(CFG.firebase));
+      const app = initializeApp(CFG.firebase);
+      let db;
+      try {  // Offline-Speicher: Liste ist auch ohne Internet da, Änderungen werden später hochgeladen
+        db = fs.initializeFirestore(app, { localCache: fs.persistentLocalCache({ tabManager: fs.persistentMultipleTabManager() }) });
+      } catch (e) { console.warn("Kein Offline-Speicher", e); db = fs.getFirestore(app); }
       const ref = fs.doc(db, "trackers", KEY);
-      fs.onSnapshot(ref, snap => onChange((snap.exists() && snap.data().items) || {}),
-        err => { toast("Verbindung zur Datenbank fehlgeschlagen: " + err.code); });
+      fs.onSnapshot(ref, { includeMetadataChanges: true }, snap => {
+        SYNC.pending = snap.metadata.hasPendingWrites;
+        SYNC.fromCache = snap.metadata.fromCache;
+        onChange((snap.exists() && snap.data().items) || {});
+      }, err => { toast("Verbindung zur Datenbank fehlgeschlagen: " + err.code); });
       return {
         kind: "firebase",
         set: (slug, obj) => fs.setDoc(ref, { items: { [slug]: obj }, updated: fs.serverTimestamp() }, { merge: true }),
@@ -71,7 +81,7 @@ async function makeStore(onChange) {
 const saveItem = (slug, patch) => {
   const obj = { ...(ITEMS[slug] || {}), ...patch };
   ITEMS[slug] = obj; render();
-  return store.set(slug, obj);
+  bg(store.set(slug, obj));
 };
 
 // Ändert mehrere Einträge auf einmal (patchFn bekommt slug + alten Eintrag, gibt Änderungen zurück oder null = löschen)
@@ -87,17 +97,14 @@ async function changeMany(slugs, patchFn, message) {
     else { sets[slug] = { ...ITEMS[slug], ...patch }; ITEMS[slug] = sets[slug]; }
   }
   render();
-  try {
-    if (Object.keys(sets).length) await store.setMany(sets);
-    if (dels.length) await store.delMany(dels);
-  } catch (e) { console.error(e); toast("Fehler beim Speichern: " + (e.code || e.message)); return; }
+  if (Object.keys(sets).length) bg(store.setMany(sets));
+  if (dels.length) bg(store.delMany(dels));
   if (message) toast(message, () => restore(before));
 }
 async function restore(before) {
   for (const [slug, obj] of Object.entries(before)) ITEMS[slug] = obj;
   render();
-  try { await store.setMany(before); toast("Rückgängig gemacht"); }
-  catch (e) { toast("Rückgängig fehlgeschlagen: " + (e.code || e.message)); }
+  bg(store.setMany(before)); toast("Rückgängig gemacht");
 }
 
 // ------------------------------------------------------------ Katalog
@@ -268,9 +275,9 @@ async function adopt(slug) {
   const target = it.asura_match.slug;
   if (!ITEMS[target]) {
     const x = BY_SLUG.get(target);
-    await saveItem(target, { c: "planned", p: it.priority, r: 0, n: it.note, s: x?.st, a: Date.now() });
+    saveItem(target, { c: "planned", p: it.priority, r: 0, n: it.note, s: x?.st, a: Date.now() });
   }
-  delete ITEMS[slug]; await store.del(slug);
+  delete ITEMS[slug]; render(); bg(store.del(slug));
 }
 
 // ------------------------------------------------------------ Karten
@@ -430,7 +437,11 @@ function renderTabs() {
 
 function connNote() {
   if (!store) return "";
-  if (store.kind === "firebase") return "";
+  if (store.kind === "firebase") {
+    if (!navigator.onLine) return `<div class="conn offline">📴 Offline – alles funktioniert weiter. ${SYNC.pending ? "Deine Änderungen werden hochgeladen, sobald du wieder Internet hast." : "Asura-Stand " + (CAT.updated ? ago(CAT.updated * 1000) : "unbekannt") + "."}</div>`;
+    if (SYNC.pending) return `<div class="conn">⏳ Änderungen werden gespeichert …</div>`;
+    return "";
+  }
   const why = !CFG.firebase ? "Noch keine Online-Datenbank eingerichtet"
     : !KEY ? "Noch keine Liste verknüpft – unter ⚙ eine anlegen" : "Datenbank nicht erreichbar";
   return `<div class="conn warn">⚠️ ${why}: deine Liste wird nur auf diesem Gerät gespeichert.</div>`;
@@ -465,6 +476,7 @@ function render() {
     const reading = mine;
     const alerts = reading.filter(i => i.status_alert && !i.unread).sort(byPrioTime);
     const fresh = reading.filter(i => i.unread > 0).sort(byPrioTime);
+    if (fresh.length && !selectMode && !filterText) html += `<button class="tripbtn" id="tripopen">🧳 Für die Fahrt vorbereiten <span>${fresh.reduce((a, i) => a + i.unread, 0)} ungelesene Chapter in ${fresh.length} Serien</span></button>`;
     const rest = reading.filter(i => !i.unread && !i.status_alert);
     html +=
       section("alerts", "Neuigkeiten", alerts, cardReading, { toggle: false }) +
@@ -505,6 +517,7 @@ $("#tabs").addEventListener("click", e => {
 
 main.addEventListener("click", async e => {
   if (e.target.closest("[data-clearfilter]")) { setFilter(""); return; }
+  if (e.target.closest("#tripopen")) { openTrip(); return; }
   if (selectMode) {
     const h2 = e.target.closest("h2");
     if (h2) {  // ganzen Abschnitt auswählen / abwählen
@@ -563,6 +576,58 @@ main.addEventListener("click", async e => {
 });
 
 $("#reload").onclick = async () => { await loadCatalog(); toast(CAT.updated ? `Asura-Stand ${ago(CAT.updated * 1000)}` : "Katalog noch nicht da"); };
+
+// ------------------------------------------------------------ Für die Fahrt
+// Merkt sich pro Gerät, was schon in Asura Offline geladen ist (bis zu welchem Chapter).
+const tripDone = (() => { try { return JSON.parse(lsGet("trip-done") || "{}"); } catch { return {}; } })();
+const saveTrip = () => lsSet("trip-done", JSON.stringify(tripDone));
+function renderTrip() {
+  const items = LIST.filter(i => i.category === "reading" && i.unread > 0).sort(byPrioTime);
+  const isDone = it => (tripDone[it.slug] || 0) >= (it.latest_free || 0);
+  const open = items.filter(i => !isDone(i));
+  const chapters = open.reduce((a, i) => a + i.unread, 0);
+  let body = `<div class="tripsum">
+      <div><b>${open.length ? `Noch ${open.length} ${open.length === 1 ? "Serie" : "Serien"} herunterladen` : "Alles geladen ✓"}</b>
+        <div class="hint">${open.length ? `${chapters} ungelesene Chapter` : "Gute Fahrt! 📖"} · ${items.length - open.length} von ${items.length} erledigt</div></div>
+      <a class="btn primary" href="https://asura.gg" target="_blank" rel="noopener">Asura Offline öffnen ↗</a>
+    </div>
+    <ol class="tripsteps">
+      <li>Im <b>WLAN</b> Asura Offline öffnen (Premium-Login) und die Serien unten herunterladen.</li>
+      <li>Hier jeweils abhaken – kommt später ein neues Chapter dazu, ist der Haken wieder weg.</li>
+      <li>Einmal im <b>Flugmodus</b> testen, ob alles lesbar ist.</li>
+    </ol>`;
+  let last = null;
+  for (const it of items) {
+    if (it.priority !== last) { last = it.priority; body += `<div class="prio-sep">${stars(it.priority)} ${PRIOS.find(p => p.v === it.priority)?.l}</div>`; }
+    const done = isDone(it);
+    body += `<label class="triprow ${done ? "done" : ""}" data-slug="${esc(it.slug)}">
+      <input type="checkbox" ${done ? "checked" : ""}>
+      ${it.cover ? `<img src="${esc(it.cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.visibility='hidden'">` : `<span class="nocover small"></span>`}
+      <span class="tripinfo"><b>${esc(it.title)}</b>
+        <span class="hint">Ch. ${fmt(it.next)}${it.unread > 1 ? "–" + fmt(it.latest_free) : ""} · ${it.unread} ${it.unread === 1 ? "Chapter" : "Chapter"}${it.locked.length ? ` · 🔒 ${it.locked.length} noch gesperrt` : ""}</span></span>
+      <a class="btn small ghost" href="${esc(it.url)}" target="_blank" rel="noopener" title="Serie auf Asura öffnen">↗</a>
+    </label>`;
+  }
+  body += `<div class="row" style="margin-top:12px"><button class="btn small" id="tripcopy">Liste kopieren</button>
+    <button class="btn small ghost" id="tripreset">Haken zurücksetzen</button></div>`;
+  $("#trip-body").innerHTML = body;
+}
+function openTrip() { renderTrip(); openSheet($("#tripsheet")); }
+$("#trip-body").addEventListener("click", e => {
+  if (e.target.closest("a")) return;
+  if (e.target.id === "tripcopy") {
+    const items = LIST.filter(i => i.category === "reading" && i.unread > 0).sort(byPrioTime);
+    const text = items.map(i => `${stars(i.priority)} ${i.title}: Ch. ${fmt(i.next)}${i.unread > 1 ? "–" + fmt(i.latest_free) : ""} (${i.unread})`).join("\n");
+    navigator.clipboard?.writeText(text).then(() => toast("Liste kopiert"), () => toast("Kopieren nicht möglich"));
+    return;
+  }
+  if (e.target.id === "tripreset") { for (const k in tripDone) delete tripDone[k]; saveTrip(); renderTrip(); return; }
+  const row = e.target.closest(".triprow"); if (!row) return;
+  if (e.target.tagName !== "INPUT") return;  // Label-Klick löst Checkbox aus
+  const it = LIST.find(i => i.slug === row.dataset.slug);
+  if (e.target.checked) tripDone[it.slug] = it.latest_free || it.latest || 0; else delete tripDone[it.slug];
+  saveTrip(); renderTrip();
+});
 
 // ------------------------------------------------------------ Mehrere auswählen
 function setSelectMode(on, first) {
@@ -866,10 +931,17 @@ $("#importfile").addEventListener("change", async e => {
     if (!n) { toast("In der Datei wurden keine Serien gefunden"); return; }
     if (!confirm(`${n} Einträge übernehmen? Gleichnamige Einträge in deiner Liste werden überschrieben.`)) return;
     Object.assign(ITEMS, out); render();
-    await store.setMany(out);
+    bg(store.setMany(out));
     toast(`${n} Einträge übernommen ✓`); closeSheets();
   } catch (err) { console.error(err); toast("Datei konnte nicht gelesen werden"); }
 });
+
+// ------------------------------------------------------------ Offline-Fähigkeit
+window.addEventListener("online", () => { render(); loadCatalog(); });
+window.addEventListener("offline", render);
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch(e => console.warn("Service Worker", e));
+}
 
 // ------------------------------------------------------------ Start
 if (lsGet("compact")) document.body.classList.add("compact");
