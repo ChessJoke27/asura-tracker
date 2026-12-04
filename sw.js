@@ -3,8 +3,10 @@
 // - Katalog: erst Netz (max. 5 s), sonst letzter gespeicherter Stand
 // - Firebase-Bibliothek und Cover: einmal laden, dann aus dem Speicher
 // Die Liste selbst speichert Firebase offline (IndexedDB) und gleicht später ab.
-const VERSION = "v1";
-const APP = `app-${VERSION}`, DATA = "data", LIBS = "libs", COVERS = "covers";
+// Alle Speicher heißen „asura-…“, damit sie nicht mit anderen Seiten auf chessjoke27.github.io kollidieren.
+const VERSION = "v2";
+const APP = `asura-app-${VERSION}`, DATA = "asura-data", LIBS = "asura-libs", COVERS = "asura-covers";
+const LEGACY = ["app-v1", "data", "libs", "covers"];
 const SHELL = ["./", "index.html", "app.js", "config.js", "manifest.webmanifest",
   "icons/apple-touch-icon.png", "icons/icon-192.png", "icons/icon-512.png", "data/catalog.json"];
 
@@ -13,7 +15,8 @@ self.addEventListener("install", e => {
 });
 self.addEventListener("activate", e => {
   e.waitUntil((async () => {
-    for (const k of await caches.keys()) if (k.startsWith("app-") && k !== APP) await caches.delete(k);
+    for (const k of await caches.keys())
+      if ((k.startsWith("asura-app-") && k !== APP) || LEGACY.includes(k)) await caches.delete(k);
     await self.clients.claim();
   })());
 });
